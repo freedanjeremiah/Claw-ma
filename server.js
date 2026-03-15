@@ -124,7 +124,7 @@ const events = [
     description:
       "Hands-on workshop: build a multi-agent system that negotiates tasks and settles payments autonomously on GOAT Testnet 3.",
     host: AGENT_WALLET,
-    price_usdc: 0.001,
+    price_usdc: 0.0001,
     category: "workshop",
     capacity: 30,
     registered: [],
@@ -136,7 +136,7 @@ const events = [
     description:
       "Keynotes and panels on autonomous agent economies — payments, reputation, and governance. Featuring builders from GOAT, Metis, and LazAI.",
     host: AGENT_WALLET,
-    price_usdc: 0.002,
+    price_usdc: 0.0002,
     category: "conference",
     capacity: 100,
     registered: [],
