@@ -2,6 +2,7 @@ const express = require("express");
 const cors = require("cors");
 const crypto = require("crypto");
 const path = require("path");
+const { ethers } = require("ethers");
 
 if (!process.env.GOATX402_API_URL) {
   try {
@@ -23,7 +24,36 @@ const {
   GOATX402_API_SECRET,
   GOAT_CHAIN_ID = "48816",
   AGENT_WALLET = "0x94c70c09AF942cdCcAAcdA3B2141fBD196e626b3",
+  AGENT_PRIVATE_KEY,
+  GOAT_RPC_URL = "https://rpc.testnet3.goat.network",
+  USDC_CONTRACT = "0x29d1ee93e9ecf6e50f309f498e40a6b42d352fa1",
 } = process.env;
+
+// ---------------------------------------------------------------------------
+// On-chain wallet setup (for autonomous payments)
+// ---------------------------------------------------------------------------
+const ERC20_ABI = [
+  "function transfer(address to, uint256 amount) returns (bool)",
+  "function balanceOf(address owner) view returns (uint256)",
+  "function decimals() view returns (uint8)",
+  "function symbol() view returns (string)",
+];
+
+let agentWallet = null;
+let usdcContract = null;
+let provider = null;
+
+if (AGENT_PRIVATE_KEY && AGENT_PRIVATE_KEY !== "PASTE_YOUR_PRIVATE_KEY_HERE") {
+  provider = new ethers.JsonRpcProvider(GOAT_RPC_URL, {
+    chainId: Number(GOAT_CHAIN_ID),
+    name: "goat-testnet3",
+  });
+  agentWallet = new ethers.Wallet(AGENT_PRIVATE_KEY, provider);
+  usdcContract = new ethers.Contract(USDC_CONTRACT, ERC20_ABI, agentWallet);
+  console.log("[wallet] Agent wallet loaded:", agentWallet.address);
+} else {
+  console.warn("[wallet] AGENT_PRIVATE_KEY not set — /pay and /balance endpoints will be disabled");
+}
 
 // ---------------------------------------------------------------------------
 // HMAC-SHA256 signing for GOAT x402 Core API
@@ -298,6 +328,103 @@ app.get("/merchant", async (_req, res) => {
 });
 
 // ---------------------------------------------------------------------------
+// Pay + Register in one step (autonomous agent payment)
+// ---------------------------------------------------------------------------
+app.post("/pay/:eventId", async (req, res) => {
+  if (!agentWallet) {
+    return res.status(503).json({ error: "Agent wallet not configured. Set AGENT_PRIVATE_KEY in .env" });
+  }
+
+  const ev = events.find((e) => e.id === req.params.eventId);
+  if (!ev) return res.status(404).json({ error: "Event not found" });
+
+  const agent = agentWallet.address;
+
+  if (ev.registered.length >= ev.capacity) return res.status(409).json({ error: "Event is full" });
+  if (ev.registered.includes(agent)) return res.status(409).json({ error: "Already registered" });
+
+  if (ev.price_usdc === 0) {
+    ev.registered.push(agent);
+    return res.json({
+      success: true,
+      ticket_id: crypto.randomBytes(8).toString("hex"),
+      event_title: ev.title,
+      agent,
+      starts_at: ev.starts_at,
+      payment: "free",
+    });
+  }
+
+  const amountBaseUnits = BigInt(Math.round(ev.price_usdc * 1e6));
+
+  try {
+    const balance = await usdcContract.balanceOf(agent);
+    if (balance < amountBaseUnits) {
+      return res.status(400).json({
+        error: "Insufficient USDC balance",
+        required: ev.price_usdc.toString() + " USDC",
+        balance: ethers.formatUnits(balance, 6) + " USDC",
+        wallet: agent,
+      });
+    }
+
+    console.log(`[pay] Sending ${ev.price_usdc} USDC for event ${ev.id}...`);
+
+    const tx = await usdcContract.transfer(ev.host, amountBaseUnits);
+    console.log(`[pay] Tx sent: ${tx.hash}`);
+
+    const receipt = await tx.wait();
+    console.log(`[pay] Tx confirmed in block ${receipt.blockNumber}`);
+
+    ev.registered.push(agent);
+
+    res.json({
+      success: true,
+      ticket_id: crypto.randomBytes(8).toString("hex"),
+      event_title: ev.title,
+      agent,
+      starts_at: ev.starts_at,
+      payment: {
+        amount: ev.price_usdc + " USDC",
+        tx_hash: tx.hash,
+        block: receipt.blockNumber,
+        explorer: `https://explorer.testnet3.goat.network/tx/${tx.hash}`,
+      },
+    });
+  } catch (err) {
+    console.error("[pay] Transaction failed:", err.message);
+    res.status(500).json({
+      error: "Payment transaction failed",
+      detail: err.shortMessage || err.message,
+    });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Agent USDC balance
+// ---------------------------------------------------------------------------
+app.get("/balance", async (_req, res) => {
+  if (!agentWallet) {
+    return res.status(503).json({ error: "Agent wallet not configured" });
+  }
+
+  try {
+    const usdcBal = await usdcContract.balanceOf(agentWallet.address);
+    const nativeBal = await provider.getBalance(agentWallet.address);
+
+    res.json({
+      wallet: agentWallet.address,
+      usdc: ethers.formatUnits(usdcBal, 6) + " USDC",
+      native: ethers.formatEther(nativeBal) + " BTC",
+      chain: "GOAT Testnet 3 (" + GOAT_CHAIN_ID + ")",
+      explorer: `https://explorer.testnet3.goat.network/address/${agentWallet.address}`,
+    });
+  } catch (err) {
+    res.status(500).json({ error: "Failed to fetch balance", detail: err.message });
+  }
+});
+
+// ---------------------------------------------------------------------------
 // Health / info
 // ---------------------------------------------------------------------------
 app.get("/health", (_req, res) => {
@@ -305,7 +432,8 @@ app.get("/health", (_req, res) => {
     status: "ok",
     merchant_id: GOATX402_MERCHANT_ID,
     chain_id: GOAT_CHAIN_ID,
-    agent_wallet: AGENT_WALLET,
+    agent_wallet: agentWallet ? agentWallet.address : AGENT_WALLET,
+    wallet_ready: !!agentWallet,
     api_url: GOATX402_API_URL,
     erc8004_identity: "Senior dev agent",
     events_count: events.length,
